@@ -6,11 +6,47 @@ import os
 import re
 from agents.state import PdfChunk
 from services.convex_client import convex_query
+from langchain_openai import ChatOpenAI
+from config import settings
+import json
 
 CHUNK_SIZE = 8000
 CHUNK_OVERLAP = 300
 
-def chunk_pdf_text(text: str, filename: str) -> list[PdfChunk]:
+metadata_llm = ChatOpenAI(
+    model="gpt-4o-mini-2024-07-18",
+    api_key=settings.openai_api_key,
+    temperature=0,
+    max_tokens=256,       
+    streaming=False,
+)
+
+def extract_text_content(result) -> str:
+    content = result.content
+    if isinstance(content, str):
+        return content.strip()
+    elif isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        ).strip()
+    return ""
+
+async def extract_paper_metadata(first_page_text: str, filename: str) -> dict:
+    result = await metadata_llm.ainvoke([
+        ("system",
+         "Extract the paper's title and primary author(s) from this first-page "
+         "text. Return ONLY JSON: {\"paper_title\": \"...\", \"author\": \"...\"}. "
+         "If genuinely not determinable, use the filename-derived fallback given."),
+        ("human", f"Filename: {filename}\n\nFirst page text:\n{first_page_text[:3000]}")
+    ])
+    text = extract_text_content(result).strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"paper_title": "", "author": ""}
+
+def chunk_pdf_text(text: str, filename: str , paper_title: str = "", author: str = "") -> list[PdfChunk]:
     # Split at natural section boundaries first
     # (double newlines, lines that look like headers)
     section_pattern = re.compile(r'\n{2,}|(?=\n[A-Z][^\n]{0,60}\n)')
@@ -49,6 +85,8 @@ def chunk_pdf_text(text: str, filename: str) -> list[PdfChunk]:
     total = len(chunks)
     for c in chunks:
         c["total_chunks"] = total
+        c["known_paper_title"] = paper_title   
+        c["known_author"] = author  
 
     return chunks
 
@@ -75,7 +113,7 @@ async def get_filenames_from_convex(storage_ids: list[str]) -> dict[str, str]:
     return {item["storageId"]: item["fileName"] for item in result}
 
 async def extract_all_pdfs(urls: list[str]) -> tuple[list[str], list[str]]:
-    texts = []
+    texts, filenames = [], []
     storage_ids = [extract_storage_id(url) for url in urls]
     id_to_filename = await get_filenames_from_convex(storage_ids)
 

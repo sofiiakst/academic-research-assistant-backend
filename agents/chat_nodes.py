@@ -1,19 +1,17 @@
 import json
 from langchain_anthropic import ChatAnthropic
+from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from agents.state import ChatState
 from config import settings
 
-llm = ChatAnthropic(
-    model_name="claude-sonnet-4-5-20250929",
-    api_key=settings.anthropic_api_key,
-    streaming=True,
-    temperature=0.7,
-    max_tokens_to_sample=4096,
-    default_headers={
-        "anthropic-beta": "prompt-caching-2024-07-31",
-    },
+llm = ChatOpenAI(
+    model="gpt-4o-mini-2024-07-18",          # swap for "gpt-4.1-nano" if you want it even cheaper
+    api_key=settings.openai_api_key,
+    temperature=0.2,
+    max_tokens=1024,
+    streaming=True,                # this one DOES stream to the user
 )
 
 SYSTEM_MESSAGE_WITH_PDF = (
@@ -36,10 +34,7 @@ SYSTEM_MESSAGE_WITHOUT_PDF = (
 # Mirrors the simple mode "agent" node from your TS createWorkFlow
 
 answer_prompt = ChatPromptTemplate.from_messages([
-    SystemMessage(
-        content="{system_message}",
-        additional_kwargs={"cache_control": {"type": "ephemeral"}},
-    ),
+    ("system", "{system_message}"),   # dropped Anthropic-only cache_control here too
     ("human", (
         "{pdf_context}"
         "Conversation so far:\n{history}\n\n"

@@ -33,6 +33,7 @@ class ReportState(TypedDict):
     debates: list[Debate]
     external_sources: str       # prose summary from web search
     final_report: str
+    metadata_by_filename: dict[str, dict]
 
 class ChatState(TypedDict):
     chat_id: str

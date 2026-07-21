@@ -1,8 +1,10 @@
 from agents.state import ReportState, Claim, Debate, ChunkWorkerState
 import json
 import operator
+import traceback
 from typing import Annotated
 from langchain_anthropic import ChatAnthropic
+from langchain_openai import ChatOpenAI  
 from langchain_core.prompts import ChatPromptTemplate
 from config import settings
 from langchain_core.tools import tool
@@ -14,8 +16,10 @@ from langchain_core.messages import SystemMessage
 import asyncio
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from anthropic import RateLimitError
+from openai import RateLimitError as OpenAIRateLimitError   
 from sentence_transformers import SentenceTransformer
 import numpy as np
+from services.pdf_service import extract_paper_metadata, chunk_pdf_text
 
 # Load once at module level — stays in memory, no reload per request
 _embedder = SentenceTransformer("all-MiniLM-L6-v2")  
@@ -23,7 +27,7 @@ _embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
 
 def extract_text_content(result) -> str:
-    """Safely extract text from Claude response regardless of content format."""
+    """Safely extract text from response regardless of content format."""
     content = result.content
     if isinstance(content, str):
         return content.strip()
@@ -36,20 +40,42 @@ def extract_text_content(result) -> str:
     return ""
 
 
-llm = ChatAnthropic(
-    model_name="claude-sonnet-4-5-20250929",
-    api_key=settings.anthropic_api_key,
-    streaming=True,
-    temperature=0.5,
-    max_tokens_to_sample=4096,
-    default_headers={
-        "anthropic-beta": "prompt-caching-2024-07-31",
-    },
+llm = ChatOpenAI(
+    model="gpt-5-mini-2025-08-07",
+    api_key=settings.openai_api_key,
+    reasoning_effort="minimal",          
+    model_kwargs={"text": {"verbosity": "high"}},
+    max_completion_tokens=4096,
+    streaming=True,                      
+)
+
+
+chunk_llm = ChatOpenAI(
+    model="gpt-5-mini-2025-08-07",
+    api_key=settings.openai_api_key,
+    reasoning_effort="low",
+    max_completion_tokens=2048,
+    streaming=False,   
+)
+
+compare_llm = ChatOpenAI(
+    model="gpt-5-mini-2025-08-07",
+    api_key=settings.openai_api_key,
+    reasoning_effort="medium",
+    max_completion_tokens=2048,
+    streaming=False,
 )
 
 @tool
 async def arxiv_search(query: str) -> list[dict]:
-    """Search for academic papers on arXiv given a search query string."""
+    """Search for academic papers on arXiv given ONE search query string.
+    Call this tool multiple times (once per query) if you need to search
+    for several distinct topics — do not pass multiple queries in one call."""
+    if isinstance(query, list):
+        query = " ".join(str(q) for q in query)
+    query = str(query).strip()[:300]
+    if not query:
+        return []
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         res = await client.get(
@@ -59,41 +85,38 @@ async def arxiv_search(query: str) -> list[dict]:
         )
         res.raise_for_status()
 
-    # xmltodict turns the Atom feed into a clean dict
     feed = xmltodict.parse(res.text)
     entries = feed.get("feed", {}).get("entry", [])
-
-    # handle single result (xmltodict won't wrap it in a list)
     if isinstance(entries, dict):
         entries = [entries]
 
     return [
-        {
-            "title": e.get("title", "").strip(),
-            "link": e.get("id", "").strip(),
-            "source": "arXiv",
-        }
+        {"title": e.get("title", "").strip(), "link": e.get("id", "").strip(), "source": "arXiv"}
         for e in entries
     ]
 
+
 @tool
 async def pubmed_search(query: str) -> list[dict]:
-    """Search for biomedical academic papers on PubMed given a search query string."""
-    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    """Search for biomedical academic papers on PubMed given ONE search query string.
+    Call this tool multiple times (once per query) if you need to search
+    for several distinct topics — do not pass multiple queries in one call."""
+    if isinstance(query, list):
+        query = " ".join(str(q) for q in query)
+    query = str(query).strip()[:300]
+    if not query:
+        return []
 
+    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
     async with httpx.AsyncClient(timeout=15) as client:
-        # Step 1 — get IDs
         search_res = await client.get(
             f"{base}/esearch.fcgi",
             params={"db": "pubmed", "retmode": "json", "retmax": 5, "term": query},
         )
         search_res.raise_for_status()
         ids = search_res.json()["esearchresult"]["idlist"]
-
         if not ids:
             return []
-
-        # Step 2 — get summaries
         summary_res = await client.get(
             f"{base}/esummary.fcgi",
             params={"db": "pubmed", "retmode": "json", "id": ",".join(ids)},
@@ -102,13 +125,8 @@ async def pubmed_search(query: str) -> list[dict]:
         result = summary_res.json().get("result", {})
 
     return [
-        {
-            "title": result[uid].get("title", ""),
-            "link": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-            "source": "PubMed",
-        }
-        for uid in ids
-        if uid in result
+        {"title": result[uid].get("title", ""), "link": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/", "source": "PubMed"}
+        for uid in ids if uid in result
     ]
 
 
@@ -122,8 +140,9 @@ tools_by_name = {t.name: t for t in tools}
 # ── Extract Claims ─────────────────────────────────────────────────────────────
 
 extract_claims_prompt = ChatPromptTemplate.from_messages([
-    SystemMessage(
-        content=(
+    (
+        "system",
+        (
             "You are extracting claims from a section of an academic paper.\n\n"
             "Paper filename: {filename}\n"
             "Section: chunk {chunk_index} of {total_chunks}\n\n"
@@ -131,29 +150,45 @@ extract_claims_prompt = ChatPromptTemplate.from_messages([
             "Return ONLY a valid JSON array. Each object must have:\n"
             "Extract a MAXIMUM of 2 claims per chunk. Prioritize the most significant, \n"
             "distinct argumentative or factual claims only. Skip minor details.\n"
-            "- 'author': inferred from text, else use filename\n"
-            "- 'paper_title': full title if mentioned, else use filename\n"
+            "- 'author': inferred from the text, else ''\n"
+            "- 'paper_title': the full human-readable title of the paper if explicitly available, else ''\n"
             "- 'topic': academic subject of the claim\n"
             "- 'claim_text': a specific factual or argumentative claim\n"
             "- 'page_hint': approximate location if determinable, else ''\n\n"
             "If this chunk contains no meaningful claims return [].\n"
             "No markdown. No explanation. Pure JSON only."
         ),
-        additional_kwargs={"cache_control": {"type": "ephemeral"}},
     ),
     ("human", "Filename: {filename}\nChunk {chunk_index}/{total_chunks}\n\n{text}"),
 ])
 
-extract_claims_pipe = extract_claims_prompt | llm
+extract_claims_pipe = extract_claims_prompt | chunk_llm
+
+async def extract_metadata(state: ReportState) -> ReportState:
+
+    filenames = state["pdf_filenames"]
+    texts = state["pdf_texts"]
+
+    results = await asyncio.gather(*[
+        extract_paper_metadata(text[:3000], filename)
+        for text, filename in zip(texts, filenames)
+    ])
+
+    metadata_by_filename = dict(zip(filenames, results))
+    return {**state, "metadata_by_filename": metadata_by_filename}
+
+
 
 
 # ── Fan-out: one Send() per chunk across all PDFs ─────────────────────────────
 
 def assign_chunk_workers(state: ReportState) -> list[Send]:
     sends = []
+    metadata_by_filename = state["metadata_by_filename"]
     for i, text in enumerate(state["pdf_texts"]):
         filename = state["pdf_filenames"][i]
-        chunks = chunk_pdf_text(text, filename)
+        metadata = metadata_by_filename.get(filename, {"paper_title": "", "author": ""}) 
+        chunks = chunk_pdf_text(text, filename, metadata.get("paper_title", ""), metadata.get("author", ""))
         for chunk in chunks:
             sends.append(Send("chunk_worker", {"chunk": chunk, "claims": []}))
     return sends
@@ -188,14 +223,14 @@ async def chunk_worker(state: ChunkWorkerState) -> dict:
 
     claims = [
         Claim(
-            paper_title=item.get("paper_title", chunk["filename"]),
+            paper_title=item.get("paper_title") or chunk.get("known_paper_title") or "",
             pdf_filename=chunk["filename"],
-            author=item.get("author", chunk["filename"]),
+            author=item.get("author") or chunk.get("known_author") or "",
             topic=item.get("topic", "general"),
             claim_text=item["claim_text"],
             page_hint=item.get("page_hint", ""),
         )
-        for item in parsed
+        for item in parsed 
         if "claim_text" in item   # guard against malformed LLM output
     ][:2]
 
@@ -269,7 +304,7 @@ compare_viewpoints_prompt = ChatPromptTemplate.from_messages([
         "Return ONLY a valid JSON array of debate objects. Each must have:\n"
         "- 'topic': the subject of disagreement between papers\n"
         "- 'positions': array of objects with 'paper_title', 'author', 'argument'\n\n"
-        "Only include genuine disagreements or contrasting positions. No markdown. Pure JSON."
+        "Only include genuine disagreements or contrasting positions based on a similar topic discussed between papers. No markdown. Pure JSON."
     ),
     (
         "human",
@@ -277,7 +312,7 @@ compare_viewpoints_prompt = ChatPromptTemplate.from_messages([
     ),
 ])
 
-compare_viewpoints_pipe = compare_viewpoints_prompt | llm
+compare_viewpoints_pipe = compare_viewpoints_prompt | compare_llm 
 
 
 async def compare_viewpoints(state: ReportState) -> ReportState:
@@ -318,14 +353,23 @@ async def compare_viewpoints(state: ReportState) -> ReportState:
 
 
 # ── External Sources ───────────────────────────────────────────────────────────
-external_sources_llm = llm.bind_tools(tools)
+external_sources_base_llm = ChatOpenAI(
+    model="gpt-5-mini-2025-08-07",
+    api_key=settings.openai_api_key,
+    reasoning_effort="medium",              
+    model_kwargs={"text": {"verbosity": "low"}},
+    max_completion_tokens=1024,
+    streaming=False,                     
+)
+external_sources_llm = external_sources_base_llm.bind_tools(tools, tool_choice="required")
+
 external_sources_prompt = ChatPromptTemplate.from_messages([
     (
         "system",
         "You are a research assistant that retrieves academic papers.\n\n"
         "You MUST use the available tools to find academic papers.\n\n"
-        "Based on these debate topics and claims:\n{debates_json}\n\n"
-        "Your task is to find relevant academic papers ONLY from the provided tools "
+        "Based on the debate topics and claims given\n\n"
+        "Your task is to find relevant academic papers ONLY from the provided tools and select ones that add new information to these present claims and debates"
         "(e.g., arXiv, PubMed).\n\n"
         "Return a list of results in the following format:\n"
         "- Title: <paper title>\n"
@@ -335,13 +379,31 @@ external_sources_prompt = ChatPromptTemplate.from_messages([
         "- DO NOT summarize\n"
         "- DO NOT explain\n"
         "- DO NOT include anything except the list\n"
+        "- Preserve Markdown links exactly as provided in External Sources.\n"
+        "- Never rewrite URLs.\n"
+        "- Never remove links.\n"
+        "- Never convert a linked paper title into plain text.\n"
+        "- NEVER cite, mention, or reference any paper, arXiv ID, or study that is not \n"
+        "  explicitly present in that data — do not use outside/training knowledge here.\n"
+        "- Every source you mention MUST be a markdown link using its exact URL from the \n"
+        "  data, formatted as [Paper Title](URL). Never write a citation without its link.\n"
+        "- If the External Context data is empty, write one sentence stating that no \n"
+        "  external sources were found — do not invent any.\n\n"
         "- Only include real results returned by tools\n"
         "- Prefer recent and highly relevant papers\n"
         "- Maximum 10 results\n"
     ),
     (
         "human",
-        "Find academic papers relevant to these debate topics and claims:\n{debates_json}"
+        (
+            "ATTRIBUTED CLAIMS:\n"
+            "{claims_json}\n\n"
+
+            "IDENTIFIED DEBATES:\n"
+            "{debates_json}\n\n"
+
+            "Find relevant external academic sources."
+        )
     ),
 ])
 
@@ -349,12 +411,18 @@ external_sources_pipe = external_sources_prompt | external_sources_llm
 
 
 async def find_external_sources(state: ReportState) -> ReportState:
-    result = await external_sources_pipe.ainvoke({
-        "debates_json": json.dumps(state["debates"], indent=2)
-    })
+    try:
+        result = await external_sources_pipe.ainvoke({
+            "claims_json": json.dumps(state["claims"], indent=2),
+            "debates_json": json.dumps(state["debates"], indent=2)
+        })
+    except Exception as e: 
+        print(f"[find_external_sources] MODEL CALL FAILED: {e!r}", flush=True)
+        traceback.print_exc()
+        return {**state, "external_sources": ""}   
 
-    # result may be a tool_call message rather than plain text if the LLM
-    # decides to call a tool. We need to handle both cases.
+    print(f"[find_external_sources] tool_calls: {len(result.tool_calls or [])}", flush=True)
+    
     if result.tool_calls:
         # Execute the tool calls and collect all results
         tool_results = []
@@ -368,6 +436,7 @@ async def find_external_sources(state: ReportState) -> ReportState:
                 tool_results.extend(output)
             except Exception as e:
                 print(f"Tool execution error ({tool_call['name']}): {e}")
+                traceback.print_exc()
                 continue
 
         # Format into the plain list the assemble_report agent expects
@@ -378,7 +447,7 @@ async def find_external_sources(state: ReportState) -> ReportState:
 )
     else:
         # LLM returned prose directly (shouldn't happen often given the prompt)
-        formatted = result.content
+        formatted = extract_text_content(result)
 
     return {**state, "external_sources": formatted}
 
@@ -389,7 +458,7 @@ assemble_report_prompt = ChatPromptTemplate.from_messages([
         "system",
         "You are writing a structured academic research report.\n\n"
 
-        "Your TOP priority is clarity, readability, and professional presentation.\n\n"
+        "Your TOP priority is clarity, readability, and a simple but also professional presentation of the topics.\n\n"
 
         "FORMATTING RULES (VERY IMPORTANT):\n"
         "- Use Markdown headings (## for main sections, ### for subsections)\n"
@@ -401,10 +470,11 @@ assemble_report_prompt = ChatPromptTemplate.from_messages([
         "- Use emojis sparingly to improve readability (e.g., 🧠 📊 ⚠️)\n\n"
 
         "CITATION RULES:\n"
-        "- Always cite paper title, pdf filename, and authors inline\n"
-        "- Replace raw PDF IDs with readable names (e.g., PDF 1, PDF 2)\n"
-        "- Maintain consistent citation format throughout\n\n"
-
+        "- Cite claims by author only, e.g. 'Sedrakyan et al.' — NEVER mention filenames, \n"
+        "  storage IDs, 'PDF 1'/'PDF 2' labels, or anything resembling a file path.\n"
+        "- If an author name is unknown or looks like a filename/ID rather than a real name, \n"
+        "  refer to the work by its paper_title instead — never fall back to a filename.\n"
+        "- Maintain consistent author-based citation format throughout\n\n"
         "CONTENT INPUTS:\n"
         "Attributed claims per paper:\n{claims_json}\n\n"
         "Identified debates:\n{debates_json}\n\n"
@@ -413,12 +483,14 @@ assemble_report_prompt = ChatPromptTemplate.from_messages([
         "STRUCTURE YOUR REPORT EXACTLY AS FOLLOWS:\n\n"
 
         "## 📘 Overview\n"
-        "- Brief summary of the topic and key contributions\n\n"
+        "- Brief summary of the topic and key contributions. Explain the summary of the topics and how they are connected to each other as if the reader doesnt have a clue of the topics presented\n\n"
+        "- Use language as simple as possible to explain the connections between topics if there are any. Remember that the reader might not have a clue so elaborate a bit when it comes to complex terms\n"
 
         "## 🧠 Key Claims\n"
         "- Group claims by paper briefly\n"
         "- Use bullet points for clarity\n"
         "- Highlight important findings\n\n"
+        "- Use language as simple as possible to explain the claims found \n"
 
         "## ⚖️ Debates\n"
         "- Present debates using this format:\n"
@@ -426,12 +498,21 @@ assemble_report_prompt = ChatPromptTemplate.from_messages([
         "- Clearly explain the disagreement and implications\n\n"
 
         "## 🌍 External Context\n"
-        "- Integrate external sources naturally\n"
+        "- If {external_sources} is non-empty: integrate those sources naturally, and every \n"
+        "  single source you mention MUST be a markdown link using its EXACT url from that \n"
+        "  data — [Paper Title](URL). Do not alter, shorten, or fabricate any URL.\n"
+        "- If {external_sources} is empty or says no sources were found: write EXACTLY one \n"
+        "  sentence: 'No external sources were found for this topic.' Do NOT write anything \n"
+        "  else in this section — no general background, no papers from memory, nothing.\n\n"
         
 
         "## ✅ Conclusion\n"
         "- Summarize key insights\n"
         "- Highlight implications and future directions\n\n"
+        "CRITICAL RULE — EXTERNAL SOURCES:\n"
+        " You have NO knowledge of academic literature beyond what appears in {external_sources}. \n"
+        "Treat anything not in that exact data as unknown to you. Citing a paper from memory \n"
+        "is a critical failure, even if it seems relevant or accurate.\n\n"
 
         "FINAL INSTRUCTIONS:\n"
         "- Ensure the report is visually clean and easy to scan\n"
@@ -452,10 +533,21 @@ assemble_report_pipe = assemble_report_prompt | llm
 
 
 async def assemble_report(state: ReportState) -> ReportState:
+    claims_by_paper: dict[str, list] = {}
+    for c in state["claims"]:
+        claims_by_paper.setdefault(c["paper_title"], []).append(c)
+    slim_claims = {
+        paper: [
+            {"author": c["author"], "topic": c["topic"], "claim_text": c["claim_text"]}
+            for c in claims[:10]
+        ]   
+        for paper, claims in claims_by_paper.items()
+    }
     result = await assemble_report_pipe.ainvoke({
-        "claims_json": json.dumps(state["claims"], indent=2),
+        "claims_json": json.dumps(slim_claims, indent=2),
         "debates_json": json.dumps(state["debates"], indent=2),
         "external_sources": state["external_sources"],
     })
+    final_report = extract_text_content(result) 
 
-    return {**state, "final_report": result.content}
+    return {**state, "final_report": final_report}
