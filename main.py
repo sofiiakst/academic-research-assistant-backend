@@ -8,7 +8,7 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["https://academic-research-assistant-frontend.onrender.com", "http://localhost:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
