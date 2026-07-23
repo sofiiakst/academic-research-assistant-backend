@@ -17,13 +17,15 @@ import asyncio
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from anthropic import RateLimitError
 from openai import RateLimitError as OpenAIRateLimitError   
-from sentence_transformers import SentenceTransformer
+
 import numpy as np
 from services.pdf_service import extract_paper_metadata, chunk_pdf_text
 from pydantic import BaseModel, Field
+from openai import AsyncOpenAI
 
-# Load once at module level — stays in memory, no reload per request
-_embedder = SentenceTransformer("all-MiniLM-L6-v2")
+_openai_client = AsyncOpenAI(api_key=settings.openai_api_key)
+EMBEDDING_MODEL = "text-embedding-3-small"
+
 
 class SearchQueries(BaseModel):
     queries: list[str] = Field(
@@ -259,12 +261,18 @@ async def chunk_worker(state: ChunkWorkerState) -> dict:
 SIMILARITY_THRESHOLD = 0.85
 EMBEDDING_BATCH_SIZE = 32  # tune this based on your RAM
 
-def _encode_in_batches(texts: list[str], batch_size: int) -> np.ndarray:
-    """Encode texts in chunks to avoid holding all embeddings in memory at once."""
+async def _encode_in_batches(texts: list[str], batch_size: int = 32) -> np.ndarray:
+    """Get embeddings from OpenAI's API in batches, instead of running a local
+    model. No torch/CUDA/sentence-transformers dependency, tiny memory footprint."""
     all_embeddings = []
     for i in range(0, len(texts), batch_size):
         batch = texts[i : i + batch_size]
-        batch_embeddings = _embedder.encode(batch, convert_to_numpy=True)
+        response = await _openai_client.embeddings.create(
+            model=EMBEDDING_MODEL,
+            input=batch,
+        )
+        # response.data is already ordered to match the input batch
+        batch_embeddings = np.array([item.embedding for item in response.data])
         all_embeddings.append(batch_embeddings)
     return np.vstack(all_embeddings)
 
@@ -287,7 +295,7 @@ async def deduplicate_claims(state: ReportState) -> ReportState:
             continue
 
         texts = [c["claim_text"] for c in paper_claims]
-        embeddings = _encode_in_batches(texts, EMBEDDING_BATCH_SIZE)
+        embeddings = await _encode_in_batches(texts, EMBEDDING_BATCH_SIZE)
 
 
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
