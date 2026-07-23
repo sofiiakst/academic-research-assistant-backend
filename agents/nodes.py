@@ -20,11 +20,25 @@ from openai import RateLimitError as OpenAIRateLimitError
 from sentence_transformers import SentenceTransformer
 import numpy as np
 from services.pdf_service import extract_paper_metadata, chunk_pdf_text
+from pydantic import BaseModel, Field
 
 # Load once at module level — stays in memory, no reload per request
-_embedder = SentenceTransformer("all-MiniLM-L6-v2")  
+_embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
-
+class SearchQueries(BaseModel):
+    queries: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=6,
+        description=(
+            "2-6 short search queries, each 3-6 keywords maximum. "
+            "Use core CONCEPTS and TERMINOLOGY only — never full paper titles, "
+            "never author names, never years, never the word 'arXiv' or 'PubMed'. "
+            "Good: 'contrastive learning InfoNCE loss'. "
+            "Bad: 'Contrastive Learning of Preferences with a Contextual InfoNCE "
+            "Loss 2023 Bertram Furnkranz Muller arXiv'."
+        ),
+    )
 
 def extract_text_content(result) -> str:
     """Safely extract text from response regardless of content format."""
@@ -73,7 +87,9 @@ async def arxiv_search(query: str) -> list[dict]:
     for several distinct topics — do not pass multiple queries in one call."""
     if isinstance(query, list):
         query = " ".join(str(q) for q in query)
-    query = str(query).strip()[:300]
+    query = str(query).strip()
+    words = query.split()[:6]
+    query = " ".join(words)[:300]
     if not query:
         return []
 
@@ -103,7 +119,9 @@ async def pubmed_search(query: str) -> list[dict]:
     for several distinct topics — do not pass multiple queries in one call."""
     if isinstance(query, list):
         query = " ".join(str(q) for q in query)
-    query = str(query).strip()[:300]
+    query = str(query).strip()
+    words = query.split()[:6]
+    query = " ".join(words)[:300]
     if not query:
         return []
 
@@ -356,42 +374,28 @@ async def compare_viewpoints(state: ReportState) -> ReportState:
 external_sources_base_llm = ChatOpenAI(
     model="gpt-5-mini-2025-08-07",
     api_key=settings.openai_api_key,
-    reasoning_effort="medium",              
+    reasoning_effort="low",              
     model_kwargs={"text": {"verbosity": "low"}},
-    max_completion_tokens=1024,
+    max_completion_tokens=2048,
     streaming=False,                     
 )
 external_sources_llm = external_sources_base_llm.bind_tools(tools, tool_choice="required")
+query_gen_llm = external_sources_base_llm.with_structured_output(SearchQueries)
 
 external_sources_prompt = ChatPromptTemplate.from_messages([
     (
         "system",
-        "You are a research assistant that retrieves academic papers.\n\n"
-        "You MUST use the available tools to find academic papers.\n\n"
-        "Based on the debate topics and claims given\n\n"
-        "Your task is to find relevant academic papers ONLY from the provided tools and select ones that add new information to these present claims and debates"
-        "(e.g., arXiv, PubMed).\n\n"
-        "Return a list of results in the following format:\n"
-        "- Title: <paper title>\n"
-        "  Link: <direct URL>\n"
-        "  Source: <arXiv or PubMed>\n\n"
-        "Rules:\n"
-        "- DO NOT summarize\n"
-        "- DO NOT explain\n"
-        "- DO NOT include anything except the list\n"
-        "- Preserve Markdown links exactly as provided in External Sources.\n"
-        "- Never rewrite URLs.\n"
-        "- Never remove links.\n"
-        "- Never convert a linked paper title into plain text.\n"
-        "- NEVER cite, mention, or reference any paper, arXiv ID, or study that is not \n"
-        "  explicitly present in that data — do not use outside/training knowledge here.\n"
-        "- Every source you mention MUST be a markdown link using its exact URL from the \n"
-        "  data, formatted as [Paper Title](URL). Never write a citation without its link.\n"
-        "- If the External Context data is empty, write one sentence stating that no \n"
-        "  external sources were found — do not invent any.\n\n"
-        "- Only include real results returned by tools\n"
-        "- Prefer recent and highly relevant papers\n"
-        "- Maximum 10 results\n"
+        "You generate short academic search queries.\n\n"
+        "Given the claims and debates below, generate 2-6 SHORT keyword search "
+        "queries (3-6 words each) capturing the core CONCEPTS discussed — not "
+        "full paper titles, not author names, not publication years, not source "
+        "names like 'arXiv' or 'PubMed'. Think of these as search-engine queries.\n\n"
+        "Example GOOD query: 'contrastive learning representation InfoNCE'.\n"
+        "Example BAD query (too specific, returns zero results): "
+        "'Contrastive Learning of Preferences with a Contextual InfoNCE Loss 2023'.\n\n"
+        "Choose queries that would surface papers adding NEW information beyond "
+        "what's already in the claims/debates below — not queries that just "
+        "restate what's already known."
     ),
     (
         "human",
@@ -402,53 +406,50 @@ external_sources_prompt = ChatPromptTemplate.from_messages([
             "IDENTIFIED DEBATES:\n"
             "{debates_json}\n\n"
 
-            "Find relevant external academic sources."
+            "Generate the search queries."
         )
     ),
 ])
 
 external_sources_pipe = external_sources_prompt | external_sources_llm
+query_gen_pipe = external_sources_prompt | query_gen_llm
 
 
 async def find_external_sources(state: ReportState) -> ReportState:
+    claims_by_paper: dict[str, list] = {}
+    for c in state["claims"]:
+        claims_by_paper.setdefault(c["paper_title"], []).append(c)
+    slim_claims = {
+        paper: [{"author": c["author"], "claim_text": c["claim_text"]} for c in claims[:5]]
+        for paper, claims in claims_by_paper.items()
+    }
     try:
-        result = await external_sources_pipe.ainvoke({
-            "claims_json": json.dumps(state["claims"], indent=2),
-            "debates_json": json.dumps(state["debates"], indent=2)
+        result = await query_gen_pipe.ainvoke({
+            "claims_json": json.dumps(slim_claims, indent=2),
+            "debates_json": json.dumps(state["debates"], indent=2),
         })
-    except Exception as e: 
-        print(f"[find_external_sources] MODEL CALL FAILED: {e!r}", flush=True)
+    except Exception as e:
+        print(f"[find_external_sources] QUERY GENERATION FAILED: {e!r}", flush=True)
         traceback.print_exc()
-        return {**state, "external_sources": ""}   
+        return {**state, "external_sources": ""}   # fail safe — report will just say no sources found
 
-    print(f"[find_external_sources] tool_calls: {len(result.tool_calls or [])}", flush=True)
-    
-    if result.tool_calls:
-        # Execute the tool calls and collect all results
-        tool_results = []
-        for tool_call in result.tool_calls:
-            tool = tools_by_name.get(tool_call["name"]) 
-            if not tool:
-                 print(f"Tool not found: {tool_call['name']}")
-                 continue
+    queries = result.queries[:5]
+    print(f"[find_external_sources] queries: {queries}", flush=True)
+    tool_results = []
+    for q in queries:
+        for search_fn in (arxiv_search, pubmed_search):
             try:
-                output = await tool.ainvoke(tool_call["args"])
-                tool_results.extend(output)
+                out = await search_fn.ainvoke({"query": q})
+                print(f"[find_external_sources]   {search_fn.name}('{q}') → {len(out)} results", flush=True)
+                tool_results.extend(out)
             except Exception as e:
-                print(f"Tool execution error ({tool_call['name']}): {e}")
-                traceback.print_exc()
+                print(f"[find_external_sources] {search_fn.name} failed: {e!r}", flush=True)
                 continue
 
-        # Format into the plain list the assemble_report agent expects
-        formatted = "\n".join(
-    f"[{i+1}] **[{r['title']}]({r['link']})**  \n"
-    f"📚 {r['source']}"
-    for i, r in enumerate(tool_results)
-)
-    else:
-        # LLM returned prose directly (shouldn't happen often given the prompt)
-        formatted = extract_text_content(result)
-
+    formatted = "\n".join(
+        f"[{i+1}] **[{r['title']}]({r['link']})**  \n📚 {r['source']}"
+        for i, r in enumerate(tool_results)
+    )
     return {**state, "external_sources": formatted}
 
 
