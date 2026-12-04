@@ -14,7 +14,14 @@ class Claim(TypedDict):
     author: str             # e.g. "Vaswani et al."
     claim_text: str         # the actual extracted claim
     page_hint: str   
-    topic: str        
+    topic: str 
+class Gap(TypedDict):
+    paper_title: str
+    pdf_filename: str
+    author: str
+    gap_type: str      # limitation | future_work | unsolved_problem | assumption
+    gap_text: str
+    stated: bool        
 
 class Debate(TypedDict):
     topic: str              # the thing being debated
@@ -34,6 +41,10 @@ class ReportState(TypedDict):
     external_sources: str       # prose summary from web search
     final_report: str
     metadata_by_filename: dict[str, dict]
+    gaps: list[Gap]
+    domain: str
+    relations: list[dict]
+    unresolved: list[dict]
 
 class ChatState(TypedDict):
     chat_id: str

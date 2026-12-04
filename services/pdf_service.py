@@ -130,3 +130,57 @@ async def extract_all_pdfs(urls: list[str]) -> tuple[list[str], list[str]]:
         )
 
     return texts, filenames
+
+_NUM = r"(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.)?"
+_HEADING_LINE = re.compile(rf"^\s*{_NUM}\s*([A-Za-z][A-Za-z ,:&/\-]{{1,70}})\s*$")
+_TOP_LEVEL = re.compile(r"^\s*(?:\d+\.?|[IVX]+\.)\s+[A-Z][A-Za-z ,:&/\-]{1,70}\s*$")
+_STRIP_NUM = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+")
+_GAP_HEADING = re.compile(
+    r"(discussion|limitations?|future\s+(work|research|directions?)|open\s+(problems|questions|challenges)|"
+    r"threats\s+to\s+validity|concluding\s+remarks|conclusions?|outlook|caveats)",
+    re.I,
+)
+_STOP_HEADING = re.compile(
+    r"^(references|bibliography|acknowledge?ments?|appendix|appendices|supplementary.*)$", re.I
+)
+
+
+def _heading_title(line: str) -> str | None:
+    if len(line) > 80:
+        return None
+    m = _HEADING_LINE.match(line)
+    return m.group(1).strip() if m else None
+
+
+def extract_gap_sections(
+    text: str, per_section: int = 5000, total: int = 12000, fallback_tail: int = 6000
+) -> tuple[str, bool]:
+    
+    lines = text.split("\n")
+
+    # Cut references/acknowledgements/appendix (only looked for in the second half of the paper)
+    cut = len(lines)
+    for i in range(len(lines) // 2, len(lines)):
+        if _STOP_HEADING.match(_STRIP_NUM.sub("", lines[i].strip())):
+            cut = i
+            break
+    body = lines[:cut]
+
+    sections, i = [], 0
+    while i < len(body):
+        title = _heading_title(body[i])
+        if title and len(title.split()) <= 8 and _GAP_HEADING.search(title):
+            j, size = i + 1, 0
+            while j < len(body) and size < per_section:
+                if _TOP_LEVEL.match(body[j]):      # next top-level heading ends this section
+                    break
+                size += len(body[j]) + 1
+                j += 1
+            sections.append("\n".join(body[i:j])[:per_section])
+            i = j
+        else:
+            i += 1
+
+    if sections:
+        return "\n\n".join(sections)[:total], False
+    return "\n".join(body)[-fallback_tail:], True
