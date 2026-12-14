@@ -7,6 +7,7 @@ from typing import AsyncGenerator
 async def generate_report_stream(
     chat_id: str,
     pdf_urls: list[str],
+    user_id: str 
 ) -> AsyncGenerator[str, None]:
 
     # 1. Download + extract — emit a progress token before the slow I/O
@@ -28,5 +29,6 @@ async def generate_report_stream(
             "final_report": "",
         },
         chat_id=chat_id,
+        user_id=user_id, 
     ):
         yield chunk

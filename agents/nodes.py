@@ -3,10 +3,9 @@ import json
 import operator
 import traceback
 from typing import Annotated
-from langchain_anthropic import ChatAnthropic
-from langchain_openai import ChatOpenAI  
 from langchain_core.prompts import ChatPromptTemplate
 from config import settings
+from services.llm_factory import make_openai
 from langchain_core.tools import tool
 import httpx
 import xmltodict
@@ -63,35 +62,31 @@ def extract_text_content(result) -> str:
     return ""
 
 
-llm = ChatOpenAI(
-    model="gpt-5-mini-2025-08-07",
-    api_key=settings.openai_api_key,
-    reasoning_effort="minimal",          
-    model_kwargs={"text": {"verbosity": "high"}},
+llm = make_openai(
+    model="gpt-6-luna",
+    reasoning_effort="low",          
+    model_kwargs={"text": {"verbosity": "medium"}},
     max_completion_tokens=6000,
     streaming=True,                      
 )
 
 
-chunk_llm = ChatOpenAI(
-    model="gpt-5-mini-2025-08-07",
-    api_key=settings.openai_api_key,
+chunk_llm = make_openai(
+    model="gpt-6-luna",
     reasoning_effort="low",
     max_completion_tokens=2048,
     streaming=False,   
 )
 
-gap_llm = ChatOpenAI(
-    model="gpt-5-mini-2025-08-07",
-    api_key=settings.openai_api_key,
+gap_llm = make_openai(
+    model="gpt-6-luna",
     reasoning_effort="low",
     max_completion_tokens=3072,
     streaming=False,
 )
 
-compare_llm = ChatOpenAI(
-    model="gpt-5-mini-2025-08-07",
-    api_key=settings.openai_api_key,
+compare_llm = make_openai(
+    model="gpt-6-luna",
     reasoning_effort="low",
     max_completion_tokens=4096,
     streaming=False,
@@ -510,9 +505,8 @@ class SearchQueries(BaseModel):
     items: list[ProblemQuery] = Field(..., min_length=1, max_length=5)
 
 
-external_sources_base_llm = ChatOpenAI(
-    model="gpt-5-mini-2025-08-07",
-    api_key=settings.openai_api_key,
+external_sources_base_llm = make_openai(
+    model="gpt-6-luna",
     reasoning_effort="low",
     model_kwargs={"text": {"verbosity": "low"}},
     max_completion_tokens=2048,

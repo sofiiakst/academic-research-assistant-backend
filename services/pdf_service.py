@@ -184,3 +184,126 @@ def extract_gap_sections(
     if sections:
         return "\n\n".join(sections)[:total], False
     return "\n".join(body)[-fallback_tail:], True
+
+_REF_HEADING = re.compile(r"^(references|bibliography)$", re.I)
+_END_HEADING = re.compile(
+    r"^(results?(\s+and\s+discussion)?|discussion|conclusions?|references|bibliography|"
+    r"acknowledge?ments?|appendix|appendices|supplementary.*)$",
+    re.I,
+)
+_METHOD_HEADING = re.compile(
+    r"(methods?|methodology|materials?\s+and\s+methods?|experimental\s+(setup|design|procedures?)|"
+    r"study\s+design|proposed\s+(method|approach|model)|approach|models?|"
+    r"problem\s+(formulation|statement|setup)|preliminaries|theoretical\s+(framework|background)|"
+    r"statistical\s+analys[ei]s|data\s+analysis|implementation(\s+details)?|experiments?|simulations?)",
+    re.I,
+)
+_DATA_HEADING = re.compile(
+    r"(data(\s+and\s+(code|materials?))?\s+availability|availability\s+of\s+(data|materials)|"
+    r"code\s+availability|datasets?|data\s+(sources?|collection)|study\s+population|participants)",
+    re.I,
+)
+_DATA_CUES = re.compile(
+    r"(data(sets?)?\s+(are|is|were|was|will\s+be)\s+(publicly\s+)?(available|accessible|provided|deposited)|"
+    r"available\s+(upon|on)\s+(reasonable\s+)?request|publicly\s+available|open[- ]access|freely\s+available|"
+    r"github\.com|zenodo|figshare|dryad|osf\.io|kaggle|huggingface|physionet|dbgap|accession|"
+    r"ethic(s|al)\s+(approval|committee)|institutional\s+review|informed\s+consent|"
+    r"obtained\s+from|collected\s+(from|by|at)|restricted|proprietary|confidential)",
+    re.I,
+)
+
+
+def _collect_sections(lines: list[str], heading_re, per_section: int, total: int) -> str:
+    sections, i = [], 0
+    while i < len(lines):
+        title = _heading_title(lines[i])
+        if title and len(title.split()) <= 8 and heading_re.search(title):
+            j, size = i + 1, 0
+            while j < len(lines) and size < per_section:
+                stripped = _STRIP_NUM.sub("", lines[j].strip())
+                if _TOP_LEVEL.match(lines[j]) or _END_HEADING.match(stripped):
+                    break
+                size += len(lines[j]) + 1
+                j += 1
+            sections.append("\n".join(lines[i:j])[:per_section])
+            i = max(j, i + 1)
+        else:
+            i += 1
+    return "\n\n".join(sections)[:total]
+
+
+def extract_method_sections(
+    text: str, methods_total: int = 16000, data_total: int = 4000, fallback_len: int = 9000
+) -> tuple[str, str, bool]:
+    """Return (methods_text, data_text, used_fallback).
+
+    methods_text: Methods / Model / Experimental setup / Statistical analysis style sections.
+    data_text: Data availability / Datasets / Participants sections PLUS any lines anywhere in the
+               paper that mention where data came from, how to access it, or restrictions.
+    Fallback (no method headings found): a slice from the first sixth of the paper onward.
+    """
+    lines = text.split("\n")
+
+    cut = len(lines)                       # drop the reference list only
+    for i in range(len(lines) // 2, len(lines)):
+        if _REF_HEADING.match(_STRIP_NUM.sub("", lines[i].strip())):
+            cut = i
+            break
+    body = lines[:cut]
+
+    methods = _collect_sections(body, _METHOD_HEADING, 12000, methods_total)
+    used_fallback = False
+    if not methods.strip():
+        flat = "\n".join(body)
+        start = len(flat) // 6
+        methods = flat[start : start + fallback_len]
+        used_fallback = True
+
+    data = _collect_sections(body, _DATA_HEADING, 2500, data_total)
+
+    cue_chunks, seen = [], set()
+    for idx, line in enumerate(body):
+        if _DATA_CUES.search(line):
+            chunk = " ".join(l.strip() for l in body[max(0, idx - 1) : idx + 2])
+            if chunk not in seen:
+                seen.add(chunk)
+                cue_chunks.append(chunk)
+    cues = "\n".join(cue_chunks)[:1500]
+
+    data_text = data
+    if cues:
+        data_text += "\n\nLines mentioning data origin or access:\n" + cues
+    return methods, data_text.strip(), used_fallback
+
+_REF_HEADING = re.compile(
+    r"^(references|bibliography|literature\s+cited|works\s+cited|reference\s+list)$", re.I
+)
+_APPENDIX_HEADING = re.compile(
+    r"^(appendix|appendices|supplementary.*|supporting\s+information)$", re.I
+)
+
+
+def extract_reference_section(
+    text: str, max_chars: int = 60000, fallback_len: int = 20000
+) -> tuple[str, bool]:
+    """Return (reference_text, used_fallback).
+
+    Finds the References / Bibliography heading in the second half of the paper and takes everything
+    after it up to an Appendix or Supplementary heading. If no heading is found, falls back to the last
+    part of the paper (the flag is returned so the guide can say the bibliography was not located).
+    """
+    lines = text.split("\n")
+    start = None
+    for i in range(len(lines) // 2, len(lines)):
+        if _REF_HEADING.match(_STRIP_NUM.sub("", lines[i].strip())):
+            start = i + 1
+            break
+    if start is None:
+        return text[-fallback_len:], True
+
+    end = len(lines)
+    for j in range(start, len(lines)):
+        if _APPENDIX_HEADING.match(_STRIP_NUM.sub("", lines[j].strip())):
+            end = j
+            break
+    return "\n".join(lines[start:end])[:max_chars], False

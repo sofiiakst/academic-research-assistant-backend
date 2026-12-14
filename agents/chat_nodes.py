@@ -2,11 +2,11 @@ import json
 import traceback
 from typing import Literal
 from pydantic import BaseModel, Field
-from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from agents.state import ChatState
 from config import settings
+from services.llm_factory import make_openai
 
 # Reuse the exact same tools the report pipeline uses — same arXiv/PubMed
 # behavior, same defensive query-length capping, same timeout handling.
@@ -26,9 +26,8 @@ def extract_text_content(result) -> str:
     return ""
 
 
-llm = ChatOpenAI(
-    model="gpt-4o-mini-2024-07-18",
-    api_key=settings.openai_api_key,
+llm = make_openai(
+    model="gpt-6-luna",
     temperature=0.2,
     max_tokens=1024,
     streaming=True,
@@ -55,9 +54,8 @@ class SearchDecision(BaseModel):
         ),
     )
 
-classifier_llm = ChatOpenAI(
+classifier_llm = make_openai(
     model="gpt-4o-mini-2024-07-18",
-    api_key=settings.openai_api_key,
     temperature=0,
     max_tokens=256,
     streaming=False,

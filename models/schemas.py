@@ -22,3 +22,11 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     chat_id: str
     content: str
+
+class MethodsRequest(BaseModel):
+    chat_id: str
+    pdf_urls: list[str]
+
+class MethodsResponse(BaseModel):   # only if you ever add a non-streaming variant
+    guide: str
+    chat_id: str

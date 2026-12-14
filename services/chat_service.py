@@ -19,15 +19,16 @@ async def chat_stream(
     chat_id: str,
     messages: list[dict],
     new_message: str,
-    pdf_urls: list[str] = [],
+    user_id: str,
+    pdf_urls: list[str] | None = None,
 ) -> AsyncGenerator[str, None]:
+    pdf_urls = pdf_urls or []
     pdf_url = pdf_urls[0] if pdf_urls else ""
 
     # Store the user message in Convex immediately
     user_args = {
         "chatId": chat_id,
         "content": new_message,
-        
     }
     if pdf_url:
         user_args["pdfUrl"] = pdf_url
@@ -65,6 +66,7 @@ async def chat_stream(
             "final_answer": "",
         },
         chat_id=chat_id,
+        user_id=user_id,
         pdf_url=pdf_url,
     ):
         yield chunk

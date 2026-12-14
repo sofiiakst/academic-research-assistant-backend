@@ -50,4 +50,17 @@ class ChatState(TypedDict):
     chat_id: str
     messages: Annotated[list[BaseMessage], operator.add]  # full conversation
     pdf_context: str       # extracted text from any attached PDFs
-    final_answer: str  
+    final_answer: str
+      
+class MethodsState(TypedDict):
+    chat_id: str
+    pdf_texts: list[str]
+    pdf_filenames: list[str]
+    metadata_by_filename: dict[str, dict]
+    method_profiles: list[dict]     # one structured profile per paper
+    comparison: dict                # shared foundations + methodological differences
+    final_guide: str
+    equation_explanations: list[dict]
+    guide_ok: bool
+    analysis_failures: list[str]
+    
